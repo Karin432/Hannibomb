@@ -1,0 +1,12 @@
+# Local release-signing credentials — never commit or share
+keystore.properties
+*.jks
+*.keystore
+
+# Android/Gradle build outputs
+.gradle/
+build/
+app/build/
+local.properties
+module/apk/*.apk
+dist/

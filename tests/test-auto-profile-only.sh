@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+MAIN="$ROOT/module/system/bin/hannibomb"
+UI="$ROOT/app/src/main/assets/index.html"
+sh -n "$MAIN"
+# The command dispatcher must not expose a manual profile-setting path.
+grep -Fq 'mode) setcfg GP_MODE ai; setcfg F_gameprofile on; echo "ERR|Profil dikelola AI Auto secara global; pergantian profil manual telah dihapus"; exit 1;;' "$MAIN"
+grep -Fq 'AI Auto Profile adalah pengendali tetap' "$MAIN"
+grep -Fq 'Profil CPU/GPU per-game manual telah dihapus' "$MAIN"
+grep -Fq 'setcfg GP_MODE ai' "$MAIN"
+! grep -Fq 'function aiGlobalToggle' "$UI"
+! grep -Fq 'function manualModePick' "$UI"
+! grep -Fq 'const PG_MODES=' "$UI"
+! grep -Fq 'function animMode(' "$UI"
+! grep -Fq 'const MODE_NAME=' "$UI"
+! grep -Fq 'const MODE_DESC=' "$UI"
+! grep -Fq "'gameprofile','gamethermal'" "$UI"
+! grep -Fq 'setMode(' "$UI"
+! grep -Fq "gpPick('mode'" "$UI"
+! grep -E "pgSet\([^,]+,[[:space:]]*'mode'" "$UI"
+grep -Fq 'AI Auto Profile' "$UI"
+grep -Fq "background:var(--bnimg,url('banner.png'))" "$UI" || grep -Fq 'background:var(--bnimg,var(--bgimg)) center/cover' "$UI"
+test -s "$ROOT/app/src/main/assets/banner.png"
+test -s "$ROOT/module/webroot/banner.png"
+! grep -Fq 'class="bn-mascot"' "$UI"
+echo 'PASS: global auto-only profile, no manual selectors, original mascot banner asset restored'

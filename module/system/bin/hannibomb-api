@@ -1,0 +1,167 @@
+#!/system/bin/sh
+# HanniBomb API publisher and read-only capability inventory.
+# Inspired by the file/API separation used by Encore and AZenith; no upstream source copied.
+DIR=/data/adb/hannibomb
+MODDIR=/data/adb/modules/hannibomb
+API=$DIR/api
+CFG=$DIR/config
+umask 022
+mkdir -p "$API" 2>/dev/null
+
+rd(){ cat "$1" 2>/dev/null; }
+cfg(){ _v=$(grep -m1 "^$1=" "$CFG" 2>/dev/null); _v=${_v#*=}; printf '%s' "${_v%%=*}"; }
+prop(){ getprop "$1" 2>/dev/null; }
+now(){ date +%s 2>/dev/null || echo 0; }
+atomic(){
+  _path=$1
+  _tmp="${_path}.tmp.$$"
+  cat > "$_tmp" || { rm -f "$_tmp"; return 1; }
+  chmod 0644 "$_tmp" 2>/dev/null
+  mv -f "$_tmp" "$_path"
+}
+append_event(){
+  _ev=$1
+  _ts=$(now)
+  printf '%s|%s\n' "$_ts" "$_ev" >> "$API/events.log"
+  tail -n 120 "$API/events.log" > "$API/events.log.tmp" 2>/dev/null && mv -f "$API/events.log.tmp" "$API/events.log"
+  printf 'timestamp=%s\nevent=%s\n' "$_ts" "$_ev" | atomic "$API/last_event"
+}
+package_pid(){
+  _pkg=$1
+  [ -n "$_pkg" ] || { echo 0; return; }
+  _p=$(pidof "$_pkg" 2>/dev/null | awk '{print $1}')
+  case $_p in ''|*[!0-9]*) echo 0;; *) echo "$_p";; esac
+}
+profile_name(){
+  case $1 in perf|performance) echo Performance;; plite) echo Performance_Lite;; eco) echo Eco;; custom) echo Custom;; *) echo Balanced;; esac
+}
+capabilities(){
+  _soc=$(prop ro.soc.model); [ -n "$_soc" ] || _soc=$(prop ro.board.platform); [ -n "$_soc" ] || _soc=$(prop ro.hardware)
+  _gpu=none; _gpupath=
+  [ -d /sys/class/kgsl/kgsl-3d0/devfreq ] && { _gpu=kgsl; _gpupath=/sys/class/kgsl/kgsl-3d0/devfreq; }
+  if [ "$_gpu" = none ]; then
+    for _d in /sys/class/devfreq/*; do
+      [ -d "$_d" ] || continue
+      case "$(basename "$_d")" in *gpu*|*mali*|*g3d*) _gpu=devfreq; _gpupath=$_d; break;; esac
+    done
+  fi
+  [ "$_gpu" = none ] && [ -e /proc/gpufreq/gpufreq_opp_freq ] && { _gpu=mtk-gpufreq; _gpupath=/proc/gpufreq; }
+  _cpu=no; [ -d /sys/devices/system/cpu/cpufreq ] && _cpu=yes
+  _policies=$(ls -d /sys/devices/system/cpu/cpufreq/policy* 2>/dev/null | wc -l | tr -d ' ')
+  _ppm=no; [ -d /proc/ppm ] && _ppm=yes
+  _ged=no; [ -d /sys/kernel/ged/hal ] && _ged=yes
+  _fpsgo=no; { [ -d /sys/kernel/fpsgo ] || [ -d /sys/kernel/fpsgo_v2 ] || [ -d /sys/kernel/mtk_fpsgo ]; } && _fpsgo=yes
+  _dvfsrc=no; { [ -d /sys/class/devfreq/mtk-dvfsrc-devfreq ] || [ -d /sys/kernel/helio-dvfsrc ]; } && _dvfsrc=yes
+  _thermal=$(ls -d /sys/class/thermal/thermal_zone* 2>/dev/null | wc -l | tr -d ' ')
+  _touch=no; [ -d /proc/touchpanel ] && _touch=yes
+  _zram=no; [ -e /sys/block/zram0/disksize ] && _zram=yes
+  _api_ver=1
+  {
+    echo "schema=$_api_ver"
+    echo "generated_epoch=$(now)"
+    echo "soc=${_soc:-unknown}"
+    echo "manufacturer=$(prop ro.product.system.manufacturer)"
+    echo "model=$(prop ro.product.model)"
+    echo "board=$(prop ro.product.board)"
+    echo "architecture=$(uname -m 2>/dev/null)"
+    echo "android_api=$(prop ro.build.version.sdk)"
+    echo "kernel=$(uname -r 2>/dev/null)"
+    echo "cpu_cpufreq=$_cpu"
+    echo "cpu_policy_count=${_policies:-0}"
+    echo "mediatek_ppm=$_ppm"
+    echo "gpu_type=$_gpu"
+    echo "gpu_path=${_gpupath:-none}"
+    echo "mediatek_ged=$_ged"
+    echo "fpsgo=$_fpsgo"
+    echo "dvfsrc=$_dvfsrc"
+    echo "thermal_zone_count=${_thermal:-0}"
+    echo "touchpanel=$_touch"
+    echo "zram=$_zram"
+    echo "thermal_framework=preserved"
+  } | atomic "$API/capabilities"
+}
+sync_state(){
+  _event=${1:-state}
+  _ts=$(now)
+  _game=$(rd "$DIR/ingame")
+  _mode=$(rd "$DIR/emode")
+  [ -n "$_mode" ] || _mode=$(cfg MODE); [ -n "$_mode" ] || _mode=balance
+  _global=$(cfg GP_MODE); [ -n "$_global" ] || _global=ai
+  _battery=$(rd /sys/class/power_supply/battery/capacity)
+  case $_battery in ''|*[!0-9]*) _battery=unknown;; esac
+  _source=manual
+  if [ -n "$_game" ]; then
+    if [ "$_global" = ai ]; then _source=ai_global_game; else _source=game_profile; fi
+  elif [ -f "$DIR/ai_bat_eco" ]; then _source=ai_battery_eco
+  elif [ "$_global" = ai ]; then _source=ai_global_idle
+  fi
+  _profile=$(profile_name "$_mode")
+  _gp_pid=$(rd "$DIR/game.pid")
+  case $_gp_pid in ''|*[!0-9]*) _gp_pid=0;; esac
+  _monitor=stopped
+  [ "$_gp_pid" -gt 0 ] 2>/dev/null && kill -0 "$_gp_pid" 2>/dev/null && _monitor=running
+  _game_pid=$(package_pid "$_game")
+  _daemon_state=active
+  case $_event in daemon:*) _daemon_state=${_event#daemon:};; esac
+  {
+    echo "schema=1"
+    echo "timestamp=$_ts"
+    echo "profile=$_mode"
+    echo "profile_name=$_profile"
+    echo "source=$_source"
+    echo "ai_global=$([ "$_global" = ai ] && echo 1 || echo 0)"
+    echo "battery_percent=$_battery"
+    echo "game_package=${_game:-none}"
+    echo "game_pid=$_game_pid"
+    echo "monitor_state=$_monitor"
+    echo "monitor_pid=$_gp_pid"
+  } | atomic "$API/current_profile"
+  {
+    echo "schema=1"
+    echo "timestamp=$_ts"
+    echo "package=${_game:-none}"
+    echo "pid=$_game_pid"
+    echo "name=${_game:-None}"
+  } | atomic "$API/gameinfo"
+  {
+    echo "schema=1"
+    echo "timestamp=$_ts"
+    echo "focused_app=${_game:-none}"
+    echo "focused_pid=$_game_pid"
+    echo "screen_awake=unknown"
+    echo "battery_level=$_battery"
+    echo "ai_global=$([ "$_global" = ai ] && echo 1 || echo 0)"
+  } | atomic "$API/app_status"
+  {
+    echo "schema=1"
+    echo "timestamp=$_ts"
+    echo "module_id=hannibomb"
+    echo "module_version=1.2.3"
+    echo "daemon_state=$_daemon_state"
+    echo "monitor_state=$_monitor"
+    echo "last_event=$_event"
+  } | atomic "$API/daemon_state"
+  capabilities
+  append_event "$_event profile=$_mode game=${_game:-none} battery=$_battery"
+}
+show_status(){
+  for _f in daemon_state current_profile gameinfo app_status capabilities last_event; do
+    [ -f "$API/$_f" ] || continue
+    echo "===== $_f ====="
+    cat "$API/$_f"
+  done
+}
+doctor(){
+  capabilities
+  echo "HanniBomb read-only capability report"
+  cat "$API/capabilities" 2>/dev/null
+  echo "profile_api=$([ -s "$API/current_profile" ] && echo ready || echo not_initialized)"
+  echo "event_log=$API/events.log"
+}
+case ${1:-status} in
+  sync) sync_state "${2:-state}"; echo "OK|state synchronized";;
+  status) show_status;;
+  doctor|caps) doctor;;
+  daemon) sync_state "daemon:${2:-active}"; echo "OK|daemon state refreshed";;
+  *) echo "ERR|usage: hannibomb-api {sync [event]|status|doctor|caps|daemon [state]}"; exit 2;;
+esac
