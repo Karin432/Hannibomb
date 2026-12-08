@@ -1,0 +1,172 @@
+name: HanniBomb Android Release
+
+on:
+  push:
+    branches:
+      - "fix/live-state-background-notification"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hannibomb-android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build signed APK and KSU/Magisk ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Android SDK Platform 35 and Build Tools 35.0.0
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+          echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Prepare private release signing files
+        shell: bash
+        env:
+          HANNIBOMB_KEYSTORE_BASE64: ${{ secrets.HANNIBOMB_KEYSTORE_BASE64 }}
+          HANNIBOMB_STORE_PASSWORD: ${{ secrets.HANNIBOMB_STORE_PASSWORD }}
+          HANNIBOMB_KEY_ALIAS: ${{ secrets.HANNIBOMB_KEY_ALIAS }}
+          HANNIBOMB_KEY_PASSWORD: ${{ secrets.HANNIBOMB_KEY_PASSWORD }}
+          KEYSTORE_FILE: ${{ runner.temp }}/hannibomb-release.jks
+        run: |
+          set -Eeuo pipefail
+          : "${HANNIBOMB_KEYSTORE_BASE64:?Missing HANNIBOMB_KEYSTORE_BASE64 secret}"
+          : "${HANNIBOMB_STORE_PASSWORD:?Missing HANNIBOMB_STORE_PASSWORD secret}"
+          : "${HANNIBOMB_KEY_ALIAS:?Missing HANNIBOMB_KEY_ALIAS secret}"
+          : "${HANNIBOMB_KEY_PASSWORD:?Missing HANNIBOMB_KEY_PASSWORD secret}"
+
+          KEYSTORE_FILE="$RUNNER_TEMP/hannibomb-release.jks"
+          printf '%s' "$HANNIBOMB_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE"
+
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          def escape_property(value: str) -> str:
+              escaped = []
+              for index, char in enumerate(value):
+                  code = ord(char)
+                  if char == '\\':
+                      escaped.append('\\\\')
+                  elif char == ' ':
+                      escaped.append('\\ ')
+                  elif char == '\t':
+                      escaped.append('\\t')
+                  elif char == '\n':
+                      escaped.append('\\n')
+                  elif char == '\r':
+                      escaped.append('\\r')
+                  elif char == '\f':
+                      escaped.append('\\f')
+                  elif char in '=:#!':
+                      escaped.append('\\' + char)
+                  elif code < 0x20 or code > 0x7E:
+                      escaped.append(f'\\u{code:04x}')
+                  else:
+                      escaped.append(char)
+              return ''.join(escaped)
+
+          values = {
+              'storeFile': os.environ['KEYSTORE_FILE'],
+              'storePassword': os.environ['HANNIBOMB_STORE_PASSWORD'],
+              'keyAlias': os.environ['HANNIBOMB_KEY_ALIAS'],
+              'keyPassword': os.environ['HANNIBOMB_KEY_PASSWORD'],
+          }
+          content = ''.join(f'{key}={escape_property(value)}\n' for key, value in values.items())
+          Path('keystore.properties').write_text(content, encoding='iso-8859-1')
+          Path('keystore.properties').chmod(0o600)
+          PY
+
+      - name: Run source regression tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          test_files=(tests/*.sh)
+          if ((${#test_files[@]} == 0)); then
+            echo "No shell regression tests found; continuing."
+          else
+            for test_file in "${test_files[@]}"; do
+              echo "Running $test_file"
+              bash "$test_file"
+            done
+          fi
+
+      - name: Build signed Release APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          gradle --no-daemon --max-workers=2 :app:clean :app:assembleRelease
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          PACKAGE="$(aapt2 dump packagename "$APK")"
+          test "$PACKAGE" = "com.hannibomb"
+          apksigner verify --verbose --print-certs "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/HanniBomb-1.2.3-Release-AI-Global.apk"
+
+      - name: Create and verify All-in-One KSU/Magisk ZIP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python tools/bundle-module-with-apk.py \
+            "dist/HanniBomb-1.2.3-Release-AI-Global.apk" \
+            --output "dist/HanniBomb-1.2.3-All-in-One-KSU-Magisk.zip"
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          archive = Path('dist/HanniBomb-1.2.3-All-in-One-KSU-Magisk.zip')
+          required = {'module.prop', 'customize.sh', 'service.sh', 'apk/hannibomb.apk'}
+          with zipfile.ZipFile(archive) as zf:
+              bad = zf.testzip()
+              missing = required - set(zf.namelist())
+          if bad or missing:
+              raise SystemExit(f'ZIP verification failed: bad={bad}, missing={sorted(missing)}')
+          print(f'ZIP integrity: OK ({archive.stat().st_size:,} bytes)')
+          PY
+
+      - name: Upload Release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HanniBomb-1.2.3-Release
+          path: |
+            dist/HanniBomb-1.2.3-Release-AI-Global.apk
+            dist/HanniBomb-1.2.3-All-in-One-KSU-Magisk.zip
+          if-no-files-found: error
+          retention-days: 30
